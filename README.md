@@ -1,54 +1,64 @@
 # ethctl
 
-Monitor a Linux Ethereum node running Reth and Lighthouse from one terminal.
-SSHで接続した端末から、同期の進み具合とホストの負荷をまとめて確認できます。
+Monitor a Linux Ethereum node running Reth and Lighthouse from a single terminal over SSH. Track sync progress, payload latency, and host resource usage, or export a snapshot as JSON.
 
 ## Quick start
 
-Python 3.10+ on Linux with systemd, cgroup v2 and a dedicated data mount.
-Uses only the Python standard library. Run as a regular user.
+Run ethctl as a regular user on Linux with Python 3.10 or later, systemd, cgroup v2, and a dedicated mount for node data. No third-party Python packages are required.
 
 ```sh
+# Show one snapshot
 python3 -I ./ethctl status
+
+# Refresh every five seconds until you press Ctrl+C
 python3 -I ./ethctl status -w 5
+
+# Export one snapshot as JSON
 python3 -I ./ethctl status --json
 ```
 
-After testing, optionally install with
-`sudo install -m 755 ./ethctl /usr/local/bin/ethctl`.
-Stop watch mode with Ctrl+C. One-shot sampling takes at least one second.
-A failed core data source produces a warning and a nonzero one-shot exit code.
+The first sample takes at least one second. In single-run mode, ethctl prints a warning and exits with a nonzero status if a core data source fails.
+
+To install ethctl system-wide after testing, run:
+
+```sh
+sudo install -m 755 ./ethctl /usr/local/bin/ethctl
+```
 
 ## Configuration
 
-| Environment | Default | Meaning |
-|---|---|---|
-| ETHCTL_DATA | /data | Dedicated filesystem mount point |
-| ETHCTL_UUID | unset | Optional expected filesystem UUID. Set for volume identity checks. |
-| ETHCTL_NIC | first IPv4 default route, then eth0 | Interface to monitor |
+Set these environment variables in your shell before running ethctl. Keep machine-specific values private.
 
-Set these in your shell before starting ethctl. Keep machine-specific values private.
-The mount check is always enabled. The public version checks UUID only when configured.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ETHCTL_DATA` | `/data` | Mount point for the node data filesystem |
+| `ETHCTL_UUID` | Unset | Expected filesystem UUID for an optional identity check |
+| `ETHCTL_NIC` | Interface on the first IPv4 default route, falling back to `eth0` | Network interface to monitor |
 
-Expected local services are reth.service and lighthouse-bn.service.
-Reth metrics use port 9002, Lighthouse metrics 5054 and beacon API 5052 on loopback.
-Keep these endpoints private. Use chrony for clock stats. Sensor availability depends on hwmon.
-NVMe health requires smartctl and permission for noninteractive sudo on its exact read command.
-Missing access leaves SMART unavailable. No validator keys or JWT are needed.
+ethctl always checks that the data path is a mount point. To retain the UUID check used in earlier versions, verify the intended filesystem's UUID and set `ETHCTL_UUID` to that fixed value. On hosts with multiple network interfaces, set `ETHCTL_NIC` explicitly.
+
+### Local services
+
+ethctl expects the systemd units `reth.service` and `lighthouse-bn.service`. It connects to the following endpoints on the loopback interface. Keep them private.
+
+| Endpoint | Port |
+| --- | ---: |
+| Reth metrics | 9002 |
+| Lighthouse metrics | 5054 |
+| Lighthouse Beacon API | 5052 |
+
+Clock statistics require chrony. Temperature and fan readings depend on the sensors exposed by Linux hwmon. NVMe health reporting requires smartctl and permission to run the exact SMART read command through noninteractive sudo. Without that permission, ethctl reports SMART as unavailable. No validator keys or JWT are required.
 
 ## Reading the display
 
-- Execution ETA covers the current stage only. History is stored in ~/.cache/ethctl/execution.json.
-- Swap is measured per service. Read IOPS and r_await are for the mounted block device.
-- VALID latency is shown after sync when samples exist. RPC averages include SYNCING replies.
-- JSON and terminal output include host and system information. Review before sharing.
+- **Execution ETA** estimates when the current execution stage will finish. It excludes later sync stages. ethctl saves progress samples in `~/.cache/ethctl/execution.json`.
+- **OPTIMISTIC** means Lighthouse is waiting for the execution layer to verify the chain head. This can occur during initial sync.
+- **VALID latency** appears after sync once Reth reports samples. The process-wide RPC average includes replies sent during sync.
+- **Swap** is shown for the host and for each monitored systemd service.
+- **Read IOPS** and **r_await** show reads per second and average read latency in microseconds for the mounted block device.
 
-## 日本語の補足
+Review terminal and JSON output before sharing it. Both include host and system information.
 
-専用マウントを前提としています。複数のNICがある場合は ETHCTL_NIC を指定してください。
-旧版のUUID照合を維持する場合は、正しいディスクのUUIDを事前に確認し、ETHCTL_UUID に固定してください。
-初期同期中の optimistic は実行層による検証待ちです。ETAには後続ステージを含みません。
+## License
 
-## Tests
-
-Run `python3 -I test_ethctl.py` from the repository root. Tests use synthetic metrics.
+[MIT](LICENSE)
