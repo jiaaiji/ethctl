@@ -1,0 +1,8 @@
+.env*
+*.log
+*.json
+*.key*
+*.pem
+*.jwt
+__pycache__/
+*.pyc

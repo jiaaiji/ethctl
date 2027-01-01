@@ -1,0 +1,552 @@
+#!/usr/bin/python3 -I
+"""Read-only Ethereum node status for Linux. Local Execution history only."""
+import argparse
+import math
+import tempfile
+import functools
+from collections import deque
+import datetime
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+VERSION = "0.5.2"
+UUID = os.getenv("ETHCTL_UUID")
+DATA = os.getenv("ETHCTL_DATA", "/data")
+NIC = os.getenv("ETHCTL_NIC")
+if not NIC:
+    try:
+        NIC = next(line.split()[0] for line in Path("/proc/net/route").read_text().splitlines()[1:]
+                   if line.split()[1]=="00000000")
+    except (OSError,StopIteration,IndexError):
+        NIC = "eth0"
+G = 1024**3
+
+def cmd(*args):
+    return subprocess.check_output(args, text=True, timeout=3, stderr=subprocess.DEVNULL).strip()
+
+def fetch(port, path="/metrics"):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        return response.read().decode()
+    finally:
+        conn.close()
+
+def metrics(port):
+    result = {}
+    for line in fetch(port).splitlines():
+        if line.startswith(("reth_info{","reth_build_info{","reth_version_info{")):
+            match=re.search(r'\bversion="v?(\d+\.\d+\.\d+)',line)
+            if match:
+                result["version"]=match[1]
+        key, _, val = line.partition(" ")
+        if key.startswith("reth_consensus_engine_beacon_new_payload_") and "{" not in key:
+            try:
+                v=float(val.split()[0])
+                if math.isfinite(v) and v>=0:
+                    result[key]=v
+            except (ValueError,IndexError):
+                pass
+        if key.startswith("reth_engine_rpc_new_payload_v"):
+            match=re.fullmatch(r'(reth_engine_rpc_new_payload_v[0-9]+)(?:_seconds)?_(sum|count)(?:\{.*\})?',key)
+            if match:
+                try:
+                    value=float(val.split()[0])
+                    if math.isfinite(value) and value>=0:
+                        name=match[1]+"_"+match[2]
+                        result[name]=result.get(name,0)+value
+                except (ValueError,IndexError):
+                    pass
+        if key.startswith(("reth_sync_entities_", "reth_sync_checkpoint{", "libp2p_peers_multi{")) or key in (
+            "reth_network_connected_peers", "reth_blockchain_tree_canonical_chain_height",
+            "beacon_head_slot", "beacon_finalized_epoch", "libp2p_peers"):
+            try:
+                result[key] = int(float(val.split()[0]))
+            except (ValueError, OverflowError, IndexError):
+                pass
+    if not result:
+        raise ValueError("no matching metrics")
+    return result
+
+def service(unit):
+    raw = cmd("/usr/bin/systemctl", "show", unit, "-p", "ActiveState,SubState,MainPID,NRestarts,MemoryCurrent,ControlGroup,ActiveEnterTimestampMonotonic,InvocationID")
+    d = dict(row.split("=", 1) for row in raw.splitlines())
+    for k in ("MainPID", "NRestarts", "MemoryCurrent"):
+        v = d.get(k, "")
+        d[k] = int(v) if v.isdigit() else None
+    ts = d.get("ActiveEnterTimestampMonotonic","")
+    if d.get("ActiveState")=="active" and ts.isdigit() and int(ts):
+        d["uptime_s"] = max(0,int(time.monotonic()-int(ts)/1e6))
+    group = d.get("ControlGroup")
+    if group:
+        try:
+            raw = (Path("/sys/fs/cgroup") / group.lstrip("/") / "memory.stat").read_text()
+            d["memory"] = parse_memory(raw)
+            d["swap_bytes"]=int((Path("/sys/fs/cgroup") / group.lstrip("/") / "memory.swap.current").read_text())
+        except (ValueError,OSError):
+            pass
+    return d
+
+def parse_memory(raw):
+    return {k:int(v) for k,v in (l.split() for l in raw.splitlines()) if k in ("anon","file","kernel","shmem")}
+
+def nic():
+    base = Path("/sys/class/net") / NIC
+    d = {k:int((base/"statistics"/k).read_text()) for k in ("rx_bytes","tx_bytes")}
+    try:
+        d["link_mbps"] = int((base/"speed").read_text())
+    except (ValueError,OSError):
+        pass
+    return d
+
+def hardware():
+    out = {}
+    for label in Path("/sys/class/hwmon").glob("hwmon*/*_label"):
+        try:
+            name = (label.parent / "name").read_text().strip()
+            sensor = label.read_text().strip()
+            k = {("coretemp","Package id 0"):"cpu_c", ("asus","cpu_fan"):"rpm",
+                 ("nvme","Composite"):"nvme_c"}.get((name,sensor))
+            if k:
+                n = int(label.with_name(label.name[:-5]+"input").read_text())
+                out[k] = n if k=="rpm" else n/1000
+        except (OSError,ValueError):
+            continue
+    mem = {k:int(v.split()[0])*1024 for k,v in
+           (row.split(":",1) for row in Path("/proc/meminfo").read_text().splitlines())}
+    out.update(ram_total=mem["MemTotal"], ram_used=mem["MemTotal"]-mem["MemAvailable"],
+               uptime_s=int(float(Path("/proc/uptime").read_text().split()[0])))
+    return out
+
+def disk():
+    if not os.path.ismount(DATA):
+        raise ValueError("expected a mounted data filesystem")
+    if UUID and cmd("/usr/bin/findmnt","-rn","-M",DATA,"-o","UUID") != UUID:
+        raise ValueError("unexpected data UUID")
+    info = shutil.disk_usage(DATA)._asdict()
+    info["used_pct"] = 100*info["used"]/info["total"]
+    return info
+
+
+def clock():
+    # chronyc in the C locale reports the remaining correction, not absolute accuracy.
+    raw = subprocess.check_output(["/usr/bin/chronyc","-n","tracking"], text=True,
+        timeout=2, env={**os.environ,"LC_ALL":"C"}, stderr=subprocess.DEVNULL)
+    lines = dict((k.strip(),v.strip()) for k,v in
+                 (r.split(":",1) for r in raw.splitlines() if ":" in r))
+    value = lines["System time"].split()
+    return dict(offset_ms=abs(float(value[0]))*1000, direction=value[2],
+                leap=lines["Leap status"], stratum=int(lines["Stratum"]))
+
+def cpu():
+    with open("/proc/stat") as f:
+        ticks = list(map(int,f.readline().split()[1:9]))
+    return dict(total=sum(ticks),idle=ticks[3]+ticks[4])
+
+def swap_stats():
+    mem={k:int(v.split()[0])*1024 for k,v in
+         (line.split(":",1) for line in Path("/proc/meminfo").read_text().splitlines())
+         if k in ("SwapTotal","SwapFree","MemAvailable")}
+    vm=dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    page=os.sysconf("SC_PAGE_SIZE")
+    return dict(total_bytes=mem["SwapTotal"],used_bytes=mem["SwapTotal"]-mem["SwapFree"],
+                available_bytes=mem.get("MemAvailable"),in_bytes=int(vm["pswpin"])*page,
+                out_bytes=int(vm["pswpout"])*page)
+
+def payload_stats(el,sync):
+    p=rpc_stats(el,sync)
+    prefix="reth_consensus_engine_beacon_new_payload_"
+    for key in ("messages","valid","invalid","syncing","accepted","error","latency_count"):
+        if prefix+key in el:
+            p[key]=int(el[prefix+key])
+    if all(sync.get(k) is False for k in ("is_syncing","el_offline","is_optimistic")) and p.get("latency_count"):
+        total=el.get(prefix+"latency_sum")
+        if total is not None:
+            p["valid_avg_ms"]=1000*total/p["latency_count"]
+        for k,name,scale in (("last","last_ms",1000),("total_gas_last","mgas",1e-6),("gas_per_second_last","mgas_s",1e-6)):
+            if prefix+k in el:
+                p[name]=el[prefix+k]*scale
+    return p
+
+def rpc_stats(el,sync):
+    stats={}
+    for k,count in el.items():
+        if not k.startswith("reth_engine_rpc_new_payload_v") or not k.endswith("_count"):
+            continue
+        seconds=el.get(k[:-6]+"_sum")
+        if seconds is not None and count>0:
+            stats[k.split("_")[-2]]=dict(calls=int(count),seconds=seconds)
+    if sync.get("is_optimistic") or sync.get("is_syncing") or sync.get("el_offline"):
+        return dict(state="syncing/offline")
+    if not all(sync.get(k) is False for k in ("is_optimistic","is_syncing","el_offline")):
+        return dict(state="sync unknown")
+    if not stats:
+        return dict(state="no samples or metric unavailable")
+    count=sum(x["calls"] for x in stats.values())
+    if not count:
+        return dict(state="no samples")
+    return dict(state="ready",versions=stats,calls=count,
+                avg_ms=1000*sum(x["seconds"] for x in stats.values())/count)
+
+def io_stats():
+    dev = os.stat(DATA).st_dev
+    ident = f"{os.major(dev)}:{os.minor(dev)}"
+    p = Path("/sys/dev/block",ident)
+    fields = (p/"stat").read_text().split()
+    return dict(device=p.resolve().name, read_bytes=int(fields[2])*512,
+                write_bytes=int(fields[6])*512,reads=int(fields[0]),read_ms=int(fields[3]))
+
+@functools.lru_cache(maxsize=8)
+def reth_journal(invocation):
+    if re.fullmatch("[a-f0-9]{32}",invocation or ""):
+        try:
+            raw = cmd("/usr/bin/journalctl","--no-pager","-o","cat","-n","1",
+                      "_SYSTEMD_INVOCATION_ID="+invocation,"--grep=Starting reth|Launching reth|reth::cli",
+                      "--case-sensitive=no")
+            m = re.search(r'\b(?:Version:\s*|version=["\x27]?|reth/?)v?(\d+\.\d+\.\d+)',raw,re.I)
+            if m:
+                return m[1]
+        except (OSError,subprocess.SubprocessError):
+            pass
+
+def identify(d, el):
+    for key,folder in (("reth","reth"),("bn","lighthouse")):
+        service_info=d[key]
+        ver=None
+        if service_info.get("SubState")=="running":
+            if key=="reth":
+                ver=el.get("version") or reth_journal(service_info.get("InvocationID"))
+            else:
+                try:
+                    version=json.loads(fetch(5052,"/eth/v1/node/version"))["data"]["version"]
+                    ver=re.search(r'Lighthouse/v?([0-9]+\.[0-9]+\.[0-9]+)',version)[1]
+                except (OSError,ValueError,TypeError,KeyError,http.client.HTTPException):
+                    pass
+        if ver:
+            service_info.update(version="v"+ver,version_source="runtime")
+        else:
+            try:
+                target=Path("/opt/ethereum",folder,"current").resolve(strict=True).name
+                if re.fullmatch(r'v[\w.+-]+',target):
+                    service_info.update(version=target,version_source="current")
+            except (OSError,RuntimeError):
+                pass
+
+class Monitor:
+    """Retain counters in RAM only. Clip partial intervals at the window edge."""
+    def __init__(self):
+        self.samples={}
+        self.peaks={}
+
+    def slope(self,key,t,value,identity=None):
+        q=self.samples.setdefault(key,deque())
+        if q and (q[-1][2]!=identity or q[-1][1]>value or t<=q[-1][0]):
+            q.clear()
+            self.peaks.pop(key,None)
+        q.append((t,value,identity))
+        while len(q)>2 and q[1][0]<=t-60:
+            q.popleft()
+        if len(q)<2:
+            return None
+        a,b,_=q[0]
+        c,f,_=q[1]
+        if a<t-60:
+            b+=(f-b)*(t-60-a)/(c-a)
+            a=t-60
+        now=(value-q[-2][1])/(t-q[-2][0])
+        self.peaks[key]=max(now,self.peaks.get(key,0))
+        return now,(value-b)/(t-a),self.peaks[key],t-a
+
+    def update(self,d,t):
+        net=d["network"]
+        for k in ("rx","tx"):
+            if k+"_bytes" in net:
+                r=self.slope(k,t,net[k+"_bytes"])
+                if r:
+                    net[k+"_mbps"],net[k+"_avg_mbps"],net[k+"_peak_mbps"]=[x*8/1e6 for x in r[:3]]
+                    net["window_s"]=r[3]
+        io=d["io"]
+        for k in ("read","write"):
+            if k+"_bytes" in io:
+                r=self.slope(k,t,io[k+"_bytes"],io["device"])
+                if r:
+                    io[k+"_mib_s"]=r[0]/2**20
+        if "reads" in io:
+            ops=self.slope("reads",t,io["reads"],io["device"])
+            delay=self.slope("delay",t,io["read_ms"],io["device"])
+            if ops:
+                io["read_iops"]=round(ops[0],1)
+                if delay and ops[0]>0:
+                    io["read_await_us"]=round(1000*delay[0]/ops[0],1)
+        swap=d.get("swap",{})
+        for direction in ("in","out"):
+            if direction+"_bytes" in swap:
+                rate=self.slope("swap_"+direction,t,swap[direction+"_bytes"])
+                if rate:
+                    swap[direction+"_kib_s"]=round(rate[0]/1024,2)
+        payload=d.get("new_payload",{})
+        session=d["reth"].get("InvocationID")
+        if payload.get("state")=="ready" and session:
+            baseline=getattr(self,"payload_base",None)
+            if baseline and baseline[0]==session:
+                prev=baseline[1]
+                n=payload["calls"]-prev["calls"]
+                if n>0:
+                    diff=sum(v["seconds"] for v in payload["versions"].values())-sum(v["seconds"] for v in prev["versions"].values())
+                    if diff>=0:
+                        payload.update(interval_calls=n,interval_ms=1000*diff/n)
+            self.payload_base=session,payload
+        else:
+            self.payload_base=None
+        ticks=d["cpu"]
+        if ticks:
+            old=getattr(self,"ticks",ticks)
+            delta=ticks["total"]-old["total"]
+            if delta>0:
+                ticks["busy_pct"]=max(0,min(100,100*(1-(ticks["idle"]-old["idle"])/delta)))
+            self.ticks=ticks
+        u=d["reth"]
+        for name,m in d["stages"].items():
+            total,done=m["total"],m["done"]
+            if total and done is not None and done<total and u.get("MainPID"):
+                r=self.slope(name,t,done,(u["MainPID"],u.get("InvocationID"),total))
+                if r:
+                    m.update(per_s=r[1],window_s=r[3])
+                    if r[1]>0 and len(self.samples[name])>=3:
+                        m["eta_s"]=round((total-done)/r[1])
+            else:
+                self.samples.pop(name,None)
+
+def snapshot():
+    errors = []
+    def read(name, fn):
+        try:
+            return fn()
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError, http.client.HTTPException) as e:
+            errors.append(f"{name} | {e}")
+            return {}
+    el = read("Reth 9002", lambda: metrics(9002))
+    cl = read("BN 5054", lambda: metrics(5054))
+    sync = read("BN 5052", lambda: json.loads(fetch(5052,"/eth/v1/node/syncing"))["data"])
+    stages = {}
+    for stage in ["Headers","Bodies","SenderRecovery","Execution","AccountHashing","StorageHashing",
+                  "MerkleExecute","TransactionLookup","IndexAccountHistory","IndexStorageHistory","Finish"]:
+        label = '{stage="'+stage+'"}'
+        n = el.get("reth_sync_entities_processed"+label)
+        total = el.get("reth_sync_entities_total"+label)
+        checkpoint = el.get("reth_sync_checkpoint"+label)
+        stages[stage] = dict(done=n,total=total,checkpoint=checkpoint,
+                             percent=round(100*n/total,3) if total and n is not None else None)
+    counts = {}
+    for key,n in cl.items():
+        direction = re.search(r'direction="(inbound|outbound)"',key)
+        if direction:
+            k = direction[1]
+            counts[k] = counts.get(k,0)+n
+    d = dict(version=VERSION,host=socket.gethostname(),time=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        reth=read("reth",lambda:service("reth.service")),bn=read("bn",lambda:service("lighthouse-bn.service")),
+        clock=read("chrony",clock),cpu=read("cpu",cpu),network=read(NIC,nic),hardware=read("sensors",hardware),disk=read(DATA,disk),sync=sync,stages=stages,
+        el_peers=el.get("reth_network_connected_peers"),height=el.get("reth_blockchain_tree_canonical_chain_height"),
+        cl_peers=cl.get("libp2p_peers"),directions=counts,epoch=cl.get("beacon_finalized_epoch"),
+        head=cl.get("beacon_head_slot"),errors=errors)
+
+    d["io"]=read("disk I/O",io_stats) if d["disk"] else {}
+    d["swap"]=read("swap",swap_stats)
+    d["new_payload"]=payload_stats(el,sync)
+    identify(d,el)
+    return d
+
+def duration(t):
+    if t is None:
+        return "-"
+    return f"{t//86400}d {t//3600%24:02}:{t//60%60:02}:{t%60:02}"
+
+def render(d, color=False):
+    def paint(s,c):
+        return f"\033[{c}m{s}\033[0m" if color else s
+    def val(x):
+        return "-" if x is None else f"{x:,}"
+    def gb(x):
+        return "-" if x is None else f"{x/G:.2f}"
+    def num(x):
+        return "-" if x is None else f"{x:.1f}"
+    h,fs,s,n = d["hardware"],d["disk"],d["sync"],d["network"]
+    io,c=d["io"],d["clock"]
+    sw=d["swap"]
+    ntp = f'{c["offset_ms"]:.3f} ms {c["direction"]}   stratum {c["stratum"]}   {c["leap"]}' if c else "unavailable"
+    rows = [paint(f'ethctl {VERSION}    {d["host"]}    {d["time"][:19].replace("T"," ")}    OS uptime {duration(h.get("uptime_s"))}',36),
+        f'CPU {num(d["cpu"].get("busy_pct"))}%   {num(h.get("cpu_c"))} C   Fan {val(h.get("rpm"))} RPM   NVMe {num(h.get("nvme_c"))} C   RAM {gb(h.get("ram_used"))}/{gb(h.get("ram_total"))} GiB',
+        f'Swap {gb(sw.get("used_bytes"))}/{gb(sw.get("total_bytes"))} GiB   In {num(sw.get("in_kib_s"))} KiB/s   Out {num(sw.get("out_kib_s"))} KiB/s   RAM available {gb(sw.get("available_bytes"))} GiB',
+        f'{DATA}    {gb(fs.get("used"))} GiB used ({num(fs.get("used_pct"))}%)   {gb(fs.get("free"))} GiB free   {gb(fs.get("total"))} GiB total',
+        f'I/O {io.get("device","-"):10} read {num(io.get("read_mib_s"))} MiB/s    write {num(io.get("write_mib_s"))} MiB/s   Read IOPS {num(io.get("read_iops"))}   r_await {num(io.get("read_await_us"))} us',
+        (f'NVMe lifetime writes {d["smart"]["written_tb"]:.2f} TB   Percentage used {d["smart"]["used_pct"]}%' if d.get("smart") else "NVMe SMART unavailable"),
+        'chrony   '+paint(ntp,32 if c.get("leap")=="Normal" else 33),
+        "",paint(f'{NIC} {val(n.get("link_mbps")):>6} Mbps {"Now":>11}  {"Avg "+str(round(n.get("window_s",0)))+"s":>13} {"Peak":>12} {"Total":>13}',36),
+        *[f'{k.upper():>8}  {num(n.get(k+"_mbps")):>20} Mbps {num(n.get(k+"_avg_mbps")):>10} Mbps {num(n.get(k+"_peak_mbps")):>8} Mbps {gb(n.get(k+"_bytes")):>8} GiB' for k in ("rx","tx")],
+        "",paint("Client / version      State       Peers    Anon    File  Kernel   Total GiB   Swap GiB    Restarts     Uptime",36)]
+    for key,title,peers in [("reth","Reth","el_peers"),("bn","LH BN","cl_peers")]:
+        u=d[key]
+        mem=u.get("memory",{})
+        state=u.get("SubState","unknown")
+        title += " "+u.get("version","-")+("*" if u.get("version_source")=="current" else "")
+        rows.append(f'{title:22}'+paint(f"{state:11}",32 if state=="running" else 31)+
+            f'{val(d[peers]):>6}'+''.join(f'{gb(mem.get(k)):>8}' for k in ("anon","file","kernel"))+
+            f'{gb(u.get("MemoryCurrent")):>9}{gb(u.get("swap_bytes")):>11}{val(u.get("NRestarts")):>11}      {duration(u.get("uptime_s"))}')
+    if any(d[k].get("version_source")=="current" for k in ("reth","bn")):
+        rows.append("* current symlink only; running version unconfirmed")
+    rows += ["",paint(f'EL  canonical height {val(d["height"])}    Progress per stage    Avg/s & ETA per stage (up to 60s)',36)]
+    for name,m in d["stages"].items():
+        p=m["percent"]
+        if p is not None:
+            bar="#"*min(22,int(22*p/100))
+            rate=f'  {m["per_s"]:,.1f}/s' if "per_s" in m else ""
+            if name=="Execution":
+                rate=f'  {m["per_s"]/1e6:,.1f} Mgas/s' if "per_s" in m else ""
+            elif "eta_s" in m:
+                rate+=f'  ~{duration(m["eta_s"])}'
+            rows.append(f'{name:20} [{bar:22}] {p:7.3f}%   {m["done"]:,} / {m["total"]:,}'+rate)
+        elif m["checkpoint"] or name=="Execution":
+            label="WAITING" if m["checkpoint"]==0 and m["total"]==0 and d["stages"]["Bodies"]["percent"] is not None and d["stages"]["Bodies"]["percent"]<100 else "progress unavailable"
+            rows.append(f'{name:20} {label}   checkpoint {val(m["checkpoint"])}')
+    ex=d["stages"]["Execution"]
+    line='Execution checkpoint '+val(ex["checkpoint"])
+    if "long_gas_s" in ex:
+        line+=f'   Avg ({duration(ex["long_window_s"])}) {ex["long_gas_s"]/1e6:,.1f} Mgas/s'
+    if "execution_end" in ex:
+        line+='   Execution ETA ~'+ex["execution_end"].replace("T"," ")
+    elif ex["total"] and ex["done"] is not None and ex["done"]<ex["total"]:
+        line+='   Execution ETA pending'
+    rows.append(line)
+    rows += ["",paint(f'CL  head {val(d["head"])}   finalized epoch {val(d["epoch"])}   in/out {val(d["directions"].get("inbound"))}/{val(d["directions"].get("outbound"))}',36)]
+    flags=[]
+    for k,yes,no in [("is_syncing","SYNCING","CAUGHT UP"),("el_offline","EL OFFLINE","EL ONLINE"),("is_optimistic","OPTIMISTIC","NOT OPTIMISTIC")]:
+        v=s.get(k)
+        flags.append(paint(yes if v is True else no if v is False else k+" UNKNOWN",32 if v is False else 33))
+    rows.append('    '.join(flags))
+    p=d["new_payload"]
+    if "messages" in p:
+        rows.append("newPayload   "+"   ".join(k.upper()+" "+val(p.get(k)) for k in ("messages","syncing","valid","accepted","invalid","error")))
+        if "valid_avg_ms" in p:
+            rows.append(f'VALID   Last {num(p.get("last_ms"))} ms   Avg {p["valid_avg_ms"]:.2f} ms ({p["latency_count"]:,} samples)   Last gas {num(p.get("mgas"))} Mgas   {num(p.get("mgas_s"))} Mgas/s')
+        elif p["state"]=="ready":
+            rows.append("VALID latency   waiting for samples")
+    if p["state"]=="ready":
+        msg=f'engine_newPayload RPC   Process avg {p["avg_ms"]:.2f} ms ({p["calls"]:,} calls, includes sync)'
+        if "interval_ms" in p:
+            msg+=f'   Interval {p["interval_ms"]:.2f} ms ({p["interval_calls"]} calls)'
+        rows.append(msg)
+    else:
+        rows.append("engine_newPayload RPC   "+("optimistic" if s.get("is_optimistic") and s.get("el_offline") is False else p["state"]))
+    rows.extend(paint("WARN  "+e,33) for e in d["errors"])
+    return "\n".join(rows)
+
+def history(d,t,folder=None):
+    m=d["stages"]["Execution"]
+    done,total=m["done"],m["total"]
+    session=d["reth"].get("InvocationID")
+    if not session or done is None or not total or not 0<done<total:
+        return
+    try:
+        root=folder or Path.home()/".cache"/"ethctl"
+        root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        path=root/"execution.json"
+        old={}
+        try:
+            old=json.loads(path.read_text())
+        except (FileNotFoundError,ValueError):
+            pass
+        if not isinstance(old,dict) or old.get("session")!=session or not all(
+            isinstance(old.get(k),(float,int)) for k in ("start","gas","last","seen","changed")) or not (
+            0<=old["start"]<=old["changed"]<=old["last"]<t and
+            0<=old["gas"]<=old["seen"]<=done):
+            old=dict(session=session,start=t,gas=done,changed=t,last=t,seen=done)
+        if done>old["seen"]:
+            old["changed"]=t
+        elapsed=t-old["start"]
+        if elapsed>=60:
+            rate=(done-old["gas"])/elapsed
+            m.update(long_gas_s=rate,long_window_s=int(elapsed))
+            if rate>0 and t-old["changed"]<600:
+                eta=round((total-done)/rate)
+                if eta<315360000:
+                    m["execution_eta_s"]=eta
+                    m["execution_end"]=datetime.datetime.fromtimestamp(time.time()+eta).astimezone().isoformat(timespec="seconds")
+        if elapsed==0 or t-old["last"]>=30:
+            old.update(last=t,seen=done)
+            with tempfile.NamedTemporaryFile(mode="w",dir=root,delete=False) as f:
+                json.dump(old,f)
+            os.replace(f.name,path)
+    except (OSError,RuntimeError,OverflowError) as e:
+        d["errors"].append("Execution history: "+str(e))
+
+def smart(device):
+    match=re.fullmatch(r"(nvme[0-9]+n[0-9]+)(?:p[0-9]+)?",device)
+    if not match:
+        return {}
+    args=["/usr/sbin/smartctl","-A","-j","/dev/"+match[1]]
+    if os.geteuid()!=0:
+        args=["/usr/bin/sudo","-n",*args]
+    try:
+        out=subprocess.run(args,capture_output=True,timeout=3)
+        log=json.loads(out.stdout)["nvme_smart_health_information_log"]
+        return dict(written_tb=int(log["data_units_written"])*512000/1e12,
+                    used_pct=int(log["percentage_used"]))
+    except (OSError,ValueError,KeyError,TypeError,subprocess.TimeoutExpired):
+        return {}
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("command",choices=["status"])
+    p.add_argument("-w","--watch",nargs="?",type=int,const=5,metavar="SECONDS")
+    p.add_argument("--json",action="store_true")
+    p.add_argument("--version",action="version",version=VERSION)
+    a=p.parse_args()
+    if a.watch is not None and a.watch<1:
+        p.error("interval must be >= 1")
+    tty=sys.stdout.isatty() and not a.json
+    monitor=Monitor()
+    seed={"reth":{},"stages":{}}
+    for name,fn in (("network",nic),("cpu",cpu),("io",io_stats),("swap",swap_stats)):
+        try:
+            seed[name]=fn()
+        except (OSError,ValueError,IndexError,KeyError):
+            seed[name]={}
+    monitor.update(seed,time.monotonic())
+    time.sleep(1)
+    refresh=0
+    disk_id=None
+    while True:
+        start=time.monotonic()
+        d=snapshot()
+        now=time.monotonic()
+        monitor.update(d,now)
+        history(d,now)
+        device=d["io"].get("device","")
+        if now>=refresh or device!=disk_id:
+            health=smart(device)
+            refresh=now+300
+            disk_id=device
+        d["smart"]=health
+        if tty and a.watch:
+            print("\033[2J\033[H",end="")
+        print(json.dumps(d) if a.json else render(d,tty and "NO_COLOR" not in os.environ),flush=True)
+        if not a.watch:
+            return int(bool(d["errors"]))
+        time.sleep(max(0.2,a.watch-(time.monotonic()-start)))
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
